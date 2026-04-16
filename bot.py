@@ -12,7 +12,7 @@ from datetime import datetime, date, timedelta
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from telegram.ext import (
     Application, CommandHandler, MessageHandler,
     CallbackQueryHandler, ContextTypes, filters,
@@ -44,8 +44,39 @@ KNOWN_NAMES      = [ROMAN_NAME, WIFE_NAME]
 TZ               = ZoneInfo("Europe/Kyiv")
 
 # ── Gemini usage counter ───────────────────────────────────────────────────────
-_GEMINI_DAILY_LIMIT = 1000  # gemini-2.0-flash-lite free tier
+_GEMINI_DAILY_LIMIT = 500  # gemini-2.5-flash free tier (10 RPM, 500 RPD)
+_USAGE_FILE = "usage.json"
 _usage: dict[str, int] = {"date": "", "text": 0, "photo": 0}
+
+
+def _load_usage() -> None:
+    today = datetime.now(TZ).strftime("%Y-%m-%d")
+    if not os.path.exists(_USAGE_FILE):
+        return
+    try:
+        with open(_USAGE_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if today in data:
+            _usage["date"] = today
+            _usage["text"] = data[today].get("text", 0)
+            _usage["photo"] = data[today].get("photo", 0)
+    except Exception as e:
+        logger.warning(f"Could not load usage.json: {e}")
+
+
+def _save_usage() -> None:
+    today = datetime.now(TZ).strftime("%Y-%m-%d")
+    try:
+        data: dict = {}
+        if os.path.exists(_USAGE_FILE):
+            with open(_USAGE_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+        data[today] = {"text": _usage["text"], "photo": _usage["photo"]}
+        with open(_USAGE_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logger.warning(f"Could not save usage.json: {e}")
+
 
 def _increment_usage(kind: str) -> None:
     today = datetime.now(TZ).strftime("%Y-%m-%d")
@@ -54,20 +85,22 @@ def _increment_usage(kind: str) -> None:
         _usage["text"] = 0
         _usage["photo"] = 0
     _usage[kind] = _usage.get(kind, 0) + 1
+    _save_usage()
+
 
 def _usage_total() -> int:
     return _usage["text"] + _usage["photo"]
 
 # ── Categories ─────────────────────────────────────────────────────────────────
 _DEFAULT_CATEGORIES = [
-    "Продукти", "Комуналка", "Смаколики", "Пиріжок", "Тварини",
-    "Серветки", "Кава", "Побутова хімія", "Заправка", "Здоров'я",
-    "Краплі", "Сім'я", "Кіно, театр", "Батьки", "Одяг і взуття",
-    "Спонтанно", "Підписки", "Лазня", "Авто", "П'ятниця",
-    "Подарунки", "Краса і догляд", "Побутова техніка", "Кафе, ресторани",
-    "Тренування", "Ремонт", "Алкоголь", "Косметика", "Іграшки",
-    "Для дому різне", "Проїзд", "Заощадження", "Робота", "Піца",
-    "Напівфабрикати", "Свята", "Косметика і гігієна", "Інше",
+    "🛒 Продукти", "💡 Комуналка", "🍬 Смаколики", "👶 Пиріжок", "🐾 Тварини",
+    "🧻 Серветки", "☕ Кава", "🪥 Побутова хімія", "⛽ Заправка", "💊 Здоров'я",
+    "💧 Краплі", "👨‍👩‍👧 Сім'я", "🎬 Кіно, театр", "👴 Батьки", "👗 Одяг і взуття",
+    "🎲 Спонтанно", "📱 Підписки", "🧖 Лазня", "🚗 Авто", "🍻 П'ятниця",
+    "🎁 Подарунки", "💅 Краса і догляд", "🔌 Побутова техніка", "🍽️ Кафе, ресторани",
+    "🏋️ Тренування", "🔧 Ремонт", "🍷 Алкоголь", "💄 Косметика", "🧸 Іграшки",
+    "🏠 Для дому різне", "🚌 Проїзд", "💰 Заощадження", "💼 Робота", "🍕 Піца",
+    "🥡 Напівфабрикати", "🎉 Свята", "❓ Інше",
 ]
 _CATEGORIES_FILE = "categories.json"
 
@@ -100,7 +133,11 @@ def _get_spreadsheet() -> gspread.Spreadsheet:
         "https://www.googleapis.com/auth/spreadsheets",
         "https://www.googleapis.com/auth/drive",
     ]
-    creds = Credentials.from_service_account_file(CREDENTIALS_FILE, scopes=scopes)
+    creds_json = os.getenv("GOOGLE_CREDENTIALS_JSON")
+    if creds_json:
+        creds = Credentials.from_service_account_info(json.loads(creds_json), scopes=scopes)
+    else:
+        creds = Credentials.from_service_account_file(CREDENTIALS_FILE, scopes=scopes)
     client = gspread.authorize(creds)
     return client.open_by_key(SHEET_ID)
 
@@ -183,13 +220,14 @@ _GEMINI_TEXT_PROMPT = (
     "Відомі імена людей: {names}\n\n"
     "Правила:\n"
     "- amount: числова сума з тексту (або null)\n"
-    "- category: СПОЧАТКУ перевір чи є в тексті точна назва категорії зі списку вище (регістр не важливий). "
-    "Якщо є — обов'язково використай її. Якщо немає точного збігу — вгадай за змістом.\n"
+    "- category: СПОЧАТКУ перевір чи є в тексті точна назва категорії зі списку вище (регістр не важливий, емоджі ігноруй). "
+    "Якщо є — обов'язково використай її. Якщо немає — вгадай за змістом.\n"
+    "- confident: false якщо товар/опис явно не відповідає категорії (напр. 'банани' → Косметика, 'молоко' → Авто). "
+    "Якщо впевнений у категорії — true.\n"
     "- account: якщо в тексті є слово 'карта', 'картка', 'картою' — поверни 'Карта'. "
     "Якщо є 'готівка', 'нал', 'кеш', 'готівкою' — поверни 'Готівка'. Інакше — null.\n"
     "- comment: весь описовий текст КРІМ суми, імені людини, назви категорії і слова рахунку (карта/готівка)\n"
     "- who: якщо в тексті є ім'я з списку людей — вкажи його. Інакше null.\n"
-    "- confident: true якщо впевнений у категорії\n\n"
     "Приклади:\n"
     '"продукти кава карта 200" → {{"amount":200,"category":"Продукти","account":"Карта","comment":"кава","who":null,"confident":true}}\n'
     '"продукти: кава, молоко 200" → {{"amount":200,"category":"Продукти","account":null,"comment":"кава, молоко","who":null,"confident":true}}\n'
@@ -209,8 +247,8 @@ _GEMINI_PHOTO_PROMPT = (
     "- amount: загальна сума чеку. Якщо є рядок 'Разом' або 'Total' — бери його. "
     "Якщо є кілька позицій без підсумку — просумуй всі ціни.\n"
     "- category: вибери з списку за типом товарів або магазину\n"
-    "- comment: назва магазину або короткий перелік товарів (не більше 50 символів)\n"
-    "- confident: true якщо впевнений у сумі і категорії\n\n"
+    "- comment: назва магазину + повний перелік усіх позицій з чеку через кому\n"
+    "- confident: false якщо не впевнений у сумі або категорії, або якщо товари явно не відповідають категорії\n\n"
     "Поверни ТІЛЬКИ JSON без markdown:\n"
     '{{"amount":<число або null>,"category":"<категорія або null>","comment":"<опис>","who":null,"confident":<true/false>}}'
 )
@@ -226,27 +264,71 @@ def _parse_gemini_json(text: str) -> dict | None:
         return None
 
 
-async def gemini_parse_text(text: str) -> dict | None:
+_GEMINI_ERR_QUOTA       = "quota"
+_GEMINI_ERR_UNAVAILABLE = "unavailable"
+_GEMINI_ERR_PARSE       = "parse"
+
+_GEMINI_USER_ERRORS = {
+    _GEMINI_ERR_QUOTA: (
+        "⛔ *Ліміт Gemini вичерпано на сьогодні.*\n"
+        "Спробуй ввести витрату вручну або зачекай до завтра.\n"
+        "Перевір: /usage"
+    ),
+    _GEMINI_ERR_UNAVAILABLE: (
+        "🌐 *Gemini тимчасово перевантажений.*\n"
+        "Зазвичай проходить за 10-30 секунд — спробуй ще раз."
+    ),
+    _GEMINI_ERR_PARSE: (
+        "🤔 *Gemini відповів некоректно.*\n"
+        "Спробуй ще раз або введи у форматі: `категорія сума`"
+    ),
+}
+
+def _gemini_error_type(e: Exception) -> str:
+    msg = str(e)
+    if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+        return _GEMINI_ERR_QUOTA
+    return _GEMINI_ERR_UNAVAILABLE
+
+
+async def _gemini_generate(contents) -> str:
+    """Виклик Gemini з одним автоматичним retry при 503."""
+    import asyncio
+    client = _gemini_client()
+    for attempt in range(2):
+        try:
+            response = client.models.generate_content(
+                model="gemini-2.5-flash", contents=contents
+            )
+            return response.text
+        except Exception as e:
+            msg = str(e)
+            if ("503" in msg or "UNAVAILABLE" in msg) and attempt == 0:
+                logger.warning("Gemini 503, retry in 4s...")
+                await asyncio.sleep(4)
+                continue
+            raise
+
+
+async def gemini_parse_text(text: str) -> dict:
     try:
-        client = _gemini_client()
         cats = ", ".join(CATEGORIES)
         names = ", ".join(KNOWN_NAMES)
         prompt = _GEMINI_TEXT_PROMPT.format(categories=cats, names=names, text=text)
-        response = client.models.generate_content(model="gemini-2.0-flash-lite", contents=prompt)
+        raw = await _gemini_generate(prompt)
         _increment_usage("text")
-        return _parse_gemini_json(response.text)
+        parsed = _parse_gemini_json(raw)
+        return parsed if parsed is not None else {"_error": _GEMINI_ERR_PARSE}
     except Exception as e:
         logger.error(f"Gemini text error: {e}")
-        return None
+        return {"_error": _gemini_error_type(e)}
 
 
-async def gemini_parse_photo(image_bytes: bytes) -> dict | None:
+async def gemini_parse_photo(image_bytes: bytes) -> dict:
     try:
-        client = _gemini_client()
         cats = ", ".join(CATEGORIES)
         prompt = _GEMINI_PHOTO_PROMPT.format(categories=cats)
 
-        # Визначаємо mime type з сигнатури байтів
         if image_bytes[:8] == b'\x89PNG\r\n\x1a\n':
             mime_type = "image/png"
         elif image_bytes[:2] == b'\xff\xd8':
@@ -259,15 +341,14 @@ async def gemini_parse_photo(image_bytes: bytes) -> dict | None:
         from google.genai import types as gt
         image_part = gt.Part.from_bytes(data=image_bytes, mime_type=mime_type)
         logger.info(f"Sending photo to Gemini: {len(image_bytes)} bytes, {mime_type}")
-        response = client.models.generate_content(
-            model="gemini-2.0-flash-lite", contents=[prompt, image_part]
-        )
-        logger.info(f"Gemini photo response: {response.text[:200]}")
+        raw = await _gemini_generate([prompt, image_part])
+        logger.info(f"Gemini photo response: {raw[:200]}")
         _increment_usage("photo")
-        return _parse_gemini_json(response.text)
+        parsed = _parse_gemini_json(raw)
+        return parsed if parsed is not None else {"_error": _GEMINI_ERR_PARSE}
     except Exception as e:
         logger.error(f"Gemini photo error: {e}")
-        return None
+        return {"_error": _gemini_error_type(e)}
 
 # ── Quick amount-only fallback ─────────────────────────────────────────────────
 def try_parse_amount(text: str) -> float | None:
@@ -292,11 +373,17 @@ def make_category_keyboard(selected: str | None = None) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(keyboard)
 
 
-def make_account_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
+def make_account_keyboard(show_change_cat: bool = False) -> InlineKeyboardMarkup:
+    rows = [[
         InlineKeyboardButton("💳 Карта", callback_data="acc:Карта"),
         InlineKeyboardButton("💵 Готівка", callback_data="acc:Готівка"),
-    ]])
+    ]]
+    if show_change_cat:
+        rows.append([
+            InlineKeyboardButton("🔀 Інша категорія", callback_data="change_cat"),
+            InlineKeyboardButton("❌ Скасувати", callback_data="cancel"),
+        ])
+    return InlineKeyboardMarkup(rows)
 
 
 def make_confirm_keyboard() -> InlineKeyboardMarkup:
@@ -461,6 +548,21 @@ async def cmd_usage(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+def _find_category(name: str) -> str:
+    """Знаходить категорію зі списку навіть якщо Gemini повернув без емоджі."""
+    name = (name or "").strip()
+    if name in CATEGORIES:
+        return name
+    # Порівнюємо тільки текстову частину (без емоджі на початку)
+    def text_only(s: str) -> str:
+        return re.sub(r"^[^\w']+", "", s).strip().lower()
+    name_t = text_only(name)
+    for cat in CATEGORIES:
+        if text_only(cat) == name_t:
+            return cat
+    return name or "❓ Інше"
+
+
 def _parse_single(data: dict | None, raw_line: str, who: str) -> dict | None:
     """Будує об'єкт витрати з відповіді Gemini або fallback."""
     if not data or not data.get("amount"):
@@ -471,7 +573,7 @@ def _parse_single(data: dict | None, raw_line: str, who: str) -> dict | None:
         data = {"amount": amount, "category": None, "comment": comment, "confident": False, "who": None, "account": None}
     return {
         "amount": float(data["amount"]),
-        "category": data.get("category") or "Інше",
+        "category": _find_category(data.get("category") or "❓ Інше"),
         "comment": data.get("comment") or "",
         "who": data.get("who") or who,
         "datetime": now_str(),
@@ -498,6 +600,16 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         status = await update.message.reply_text(f"⏳ Аналізую {len(lines)} рядки...")
         import asyncio
         results = await asyncio.gather(*[gemini_parse_text(l) for l in lines])
+
+        # Перевіряємо чи є помилка Gemini (беремо першу)
+        for res in results:
+            if res.get("_error"):
+                await status.edit_text(
+                    _GEMINI_USER_ERRORS.get(res["_error"], "❌ Невідома помилка Gemini."),
+                    parse_mode="Markdown",
+                )
+                return
+
         expenses = []
         skipped = 0
         for line, data in zip(lines, results):
@@ -541,8 +653,15 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     text = raw
     status = await update.message.reply_text("⏳ Аналізую...")
     data = await gemini_parse_text(text)
-    expense = _parse_single(data, text, who)
 
+    if data.get("_error"):
+        await status.edit_text(
+            _GEMINI_USER_ERRORS.get(data["_error"], "❌ Невідома помилка Gemini."),
+            parse_mode="Markdown",
+        )
+        return
+
+    expense = _parse_single(data, text, who)
     if not expense:
         await status.edit_text(
             "Не знайшов суму. Спробуй: `кава 85` або просто `320`",
@@ -572,8 +691,8 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     else:
         context.user_data["step"] = "account"
         await status.edit_text(
-            f"Розпізнав:\n{format_pending(expense)}\n\n🏦 Який рахунок?",
-            reply_markup=make_account_keyboard(),
+            f"Розпізнав:\n\n{format_pending(expense)}\n\n🏦 Який рахунок?",
+            reply_markup=make_account_keyboard(show_change_cat=True),
             parse_mode="Markdown",
         )
 
@@ -594,8 +713,19 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     image_bytes = bytes(await file_obj.download_as_bytearray())
     data = await gemini_parse_photo(image_bytes)
 
-    if not data or not data.get("amount"):
-        await status.edit_text("😕 Не вдалось розпізнати. Спробуй чіткіше фото або введи текстом.")
+    if data.get("_error"):
+        await status.edit_text(
+            _GEMINI_USER_ERRORS.get(data["_error"], "❌ Невідома помилка Gemini."),
+            parse_mode="Markdown",
+        )
+        return
+
+    if not data.get("amount"):
+        await status.edit_text(
+            "😕 *Не вдалось розпізнати суму на фото.*\n"
+            "Спробуй чіткіше фото або введи текстом: `категорія сума`",
+            parse_mode="Markdown",
+        )
         return
 
     expense = {
@@ -612,8 +742,8 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if confident:
         context.user_data["step"] = "account"
         await status.edit_text(
-            f"🤖 Gemini розпізнав:\n{format_pending(expense)}\n\n🏦 Який рахунок?",
-            reply_markup=make_account_keyboard(),
+            f"🤖 Gemini розпізнав:\n\n{format_pending(expense)}\n\n🏦 Який рахунок?",
+            reply_markup=make_account_keyboard(show_change_cat=True),
             parse_mode="Markdown",
         )
     else:
@@ -696,8 +826,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     # ── Змінити категорію (з екрану підтвердження) ─────────────────────────────
     elif data == "change_cat":
         context.user_data["step"] = "category"
+        acc_display = f" · {expense['account']}" if expense.get("account") else ""
         await query.edit_message_text(
-            f"💰 *{expense['amount']} грн* · {expense['account']}\n\nВибери категорію:",
+            f"💰 *{expense['amount']} грн*{acc_display}\n\nВибери категорію:",
             reply_markup=make_category_keyboard(expense["category"]),
             parse_mode="Markdown",
         )
@@ -809,13 +940,27 @@ def _next_first_of_month(hour: int, minute: int):
 
 
 # ── Main ───────────────────────────────────────────────────────────────────────
+async def _post_init(app) -> None:
+    await app.bot.set_my_commands([
+        BotCommand("help",   "Як користуватися ботом"),
+        BotCommand("stats",  "Статистика за місяць"),
+        BotCommand("cats",   "Список категорій"),
+        BotCommand("usage",  "Використання Gemini API"),
+        BotCommand("addcat", "Додати категорію"),
+        BotCommand("delcat", "Видалити категорію"),
+        BotCommand("myid",   "Мій Telegram ID"),
+        BotCommand("setup",  "Увімкнути авто-зведенки"),
+    ])
+
+
 def main() -> None:
+    _load_usage()
     if not TELEGRAM_TOKEN:
         raise SystemExit("ERROR: Встанови TELEGRAM_BOT_TOKEN у файлі .env")
     if not GEMINI_API_KEY:
         raise SystemExit("ERROR: Встанови GEMINI_API_KEY у файлі .env")
 
-    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    app = Application.builder().token(TELEGRAM_TOKEN).post_init(_post_init).build()
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))

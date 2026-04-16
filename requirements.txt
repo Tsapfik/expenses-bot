@@ -1,0 +1,6 @@
+python-telegram-bot[job-queue]==22.7
+gspread==6.2.1
+google-auth==2.49.2
+google-genai==1.73.1
+python-dotenv==1.2.2
+tzdata==2026.1

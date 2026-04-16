@@ -1,3 +1,18 @@
-expenses-bot-493501-00bb054a8514.json
+# Secrets
 .env
+expenses-bot-*.json
+
+# Runtime data
 *.log
+usage.json
+categories.json
+
+# SSH keys (в папці проекту — не треба)
+expenses_bot
+expenses_bot.pub
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
